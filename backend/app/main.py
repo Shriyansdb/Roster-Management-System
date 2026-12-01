@@ -3,10 +3,11 @@ from contextlib import asynccontextmanager
 import uuid
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .database import Base, SessionLocal, engine, get_db
+from .database import Base, IS_SQLITE, SessionLocal, engine, get_db
 from .engine.calendar import is_brand_process_operating_day
 from .engine.change_impact import find_backups_for_slot, simulate_change
 from .engine.scheduler import generate_monthly_roster
@@ -50,14 +51,25 @@ from .schemas import (
 from .seed import seed_database
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+def _create_and_seed() -> None:
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
         seed_database(db, force=False)
     finally:
         db.close()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if IS_SQLITE:
+        _create_and_seed()
+    else:
+        # Several serverless instances can start at once. A transaction-level
+        # advisory lock makes them create and seed the database one at a time.
+        with engine.begin() as lock_conn:
+            lock_conn.execute(text("SELECT pg_advisory_xact_lock(727274)"))
+            _create_and_seed()
     yield
 
 
@@ -132,7 +144,10 @@ def _build_roster_response(db: Session, month: str) -> RosterResponse:
                 notes=g.notes,
             )
             db.add(entry)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()  # another request generated this month first
         entries = db.query(RosterEntry).filter(RosterEntry.month == month).order_by(RosterEntry.date, RosterEntry.employee_id).all()
 
     val = validate_roster(month, entries, employees, brands, processes, rules, assignments, holidays, leaves)

@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from sqlalchemy import create_engine, event
+from sqlalchemy.pool import NullPool
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 
@@ -19,12 +20,15 @@ def _resolve_database_url() -> str:
 DATABASE_URL = _resolve_database_url()
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
-connect_args = {"check_same_thread": False} if IS_SQLITE else {}
-engine = create_engine(
-    DATABASE_URL,
-    connect_args=connect_args,
-    pool_pre_ping=True,
-)
+if IS_SQLITE:
+    engine_options = {"connect_args": {"check_same_thread": False}}
+else:
+    # Serverless: many short-lived instances share one database, so don't hold
+    # connections open. prepare_threshold=None keeps psycopg compatible with
+    # transaction-mode poolers such as Supabase's port 6543.
+    engine_options = {"poolclass": NullPool, "connect_args": {"prepare_threshold": None}}
+
+engine = create_engine(DATABASE_URL, **engine_options)
 if IS_SQLITE:
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragma(dbapi_connection, _connection_record):
