@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 import uuid
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -51,25 +51,30 @@ from .schemas import (
 from .seed import seed_database
 
 
+def _is_ready() -> bool:
+    if not inspect(engine).has_table(Employee.__tablename__):
+        return False
+    with SessionLocal() as db:
+        return db.query(Employee).count() > 0
+
+
 def _create_and_seed() -> None:
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-    try:
-        seed_database(db, force=False)
-    finally:
-        db.close()
+    """Create tables and seed sample data, using a single database connection."""
+    with engine.begin() as conn:
+        if not IS_SQLITE:
+            # Instances starting together take turns; released on commit.
+            conn.execute(text("SELECT pg_advisory_xact_lock(727274)"))
+        Base.metadata.create_all(bind=conn)
+        # The seeder's commits become savepoints inside this one transaction.
+        with Session(bind=conn, join_transaction_mode="create_savepoint") as db:
+            seed_database(db, force=False)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if IS_SQLITE:
+    # Normal startup: the database is already set up, so no lock is needed.
+    if not _is_ready():
         _create_and_seed()
-    else:
-        # Several serverless instances can start at once. A transaction-level
-        # advisory lock makes them create and seed the database one at a time.
-        with engine.begin() as lock_conn:
-            lock_conn.execute(text("SELECT pg_advisory_xact_lock(727274)"))
-            _create_and_seed()
     yield
 
 
